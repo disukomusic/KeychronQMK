@@ -11,6 +11,7 @@
 #include "qmk_midi.h"
 #include "midi.h"
 #include "rgb_matrix.h"
+#include "keycodes_custom.h"
 #include <string.h>
 
 extern MidiDevice midi_device;
@@ -19,15 +20,17 @@ extern MidiDevice midi_device;
  * 1. MODE DEFINITIONS & STATE VARIABLES
  * ========================================================================== */
 typedef enum {
-    MODE_LP_PROGRAMMER = 0, // Main Mode: MIDI Out + MIDI In Velocity LEDs
-    MODE_MIDI_KC_RGB   = 1, // MIDI Out + Keychron Launcher RGB Effects
-    MODE_STANDARD_KBD  = 2, // Standard Keyboard/Macro + Keychron Launcher RGB
+    MODE_LP_DRUM_RACK  = 0, // Kaskobi / Ableton Drum Rack Layout + Velocity LEDs (Default)
+    MODE_LP_PROGRAMMER = 1, // XY Programmer Layout + Velocity LEDs
+    MODE_MIDI_KC_RGB   = 2, // MIDI Out + Keychron Launcher RGB Effects
+    MODE_STANDARD_KBD  = 3, // Standard Keyboard/Macro + Keychron Launcher RGB
     MODE_COUNT
 } pad_mode_t;
 
-static pad_mode_t current_mode = MODE_LP_PROGRAMMER;
+static pad_mode_t current_mode  = MODE_LP_DRUM_RACK;
+static pad_mode_t last_lp_layout = MODE_LP_DRUM_RACK; // Remembers Drum vs XY for Mode 2
 
-// Stores the RGB state of all 100 LEDs for Launchpad Programmer Mode
+// Stores the RGB state of all 100 LEDs for Launchpad Modes
 static RGB midi_led_state[RGB_MATRIX_LED_COUNT] = {0};
 
 // Mode switching combo state: Hold (0,0) + (0,4) + (0,5)
@@ -80,13 +83,15 @@ static const RGB PROGMEM launchpad_palette[128] = {
 };
 
 /* ==========================================================================
- * 3. LAUNCHPAD GRID <-> MIDI NOTE MAPPING HELPERS
+ * 3. LAUNCHPAD GRID <-> MIDI NOTE & CC MAPPING HELPERS
  * ========================================================================== */
-static inline uint8_t matrix_to_launchpad_note(uint8_t row, uint8_t col) {
+
+// XY Programmer Layout: Row 9 (bottom) = 0..9, Row 0 (top) = 90..99
+static inline uint8_t matrix_to_xy_note(uint8_t row, uint8_t col) {
     return (9 - row) * 10 + col;
 }
 
-static inline int8_t launchpad_note_to_led_index(uint8_t note) {
+static inline int8_t xy_note_to_led_index(uint8_t note) {
     if (note >= 100) return -1;
     uint8_t lp_row     = note / 10;
     uint8_t lp_col     = note % 10;
@@ -94,29 +99,148 @@ static inline int8_t launchpad_note_to_led_index(uint8_t note) {
     return (matrix_row * 10) + lp_col;
 }
 
+// Kaskobi / Ableton Drum Rack Layout (Central 8x8 + Perimeter Edges)
+static inline int8_t matrix_to_drum_note(uint8_t row, uint8_t col) {
+    // Central 8x8 Grid: Two 4x8 Drum Rack banks (Notes 36..67 Left, 68..99 Right)
+    if (row >= 1 && row <= 8 && col >= 1 && col <= 8) {
+        if (col <= 4) {
+            return 36 + (8 - row) * 4 + (col - 1);
+        } else {
+            return 68 + (8 - row) * 4 + (col - 5);
+        }
+    }
+    // Top Edge (Row 0, Cols 1..8): Notes 28..35
+    if (row == 0 && col >= 1 && col <= 8) {
+        return 28 + (col - 1);
+    }
+    // Right Edge (Rows 1..8, Col 9): Notes 100..107 (Top to Bottom)
+    if (col == 9 && row >= 1 && row <= 8) {
+        return 100 + (row - 1);
+    }
+    // Left Edge (Rows 1..8, Col 0): Notes 108..115 (Top to Bottom)
+    if (col == 0 && row >= 1 && row <= 8) {
+        return 108 + (row - 1);
+    }
+    // Bottom Edge (Row 9, Cols 1..8): Notes 116..123 (Left to Right)
+    if (row == 9 && col >= 1 && col <= 8) {
+        return 116 + (col - 1);
+    }
+    // Corners: Top-Right (0,9) = Note 27 (Novation Logo), Top-Left (0,0) = Note 26
+    if (row == 0 && col == 9) return 27;
+    if (row == 0 && col == 0) return 26;
+    if (row == 9 && col == 0) return 124;
+    if (row == 9 && col == 9) return 125;
+    return -1;
+}
+
+// Launchpad Pro MK2 Perimeter Control Change (CC) Numbers
+static inline int8_t matrix_to_lpp_cc(uint8_t row, uint8_t col) {
+    if (row == 0 && col >= 1 && col <= 8) return 90 + col;        // Top Row: CC 91..98
+    if (row == 9 && col >= 1 && col <= 8) return col;             // Bottom Row: CC 1..8
+    if (col == 0 && row >= 1 && row <= 8) return (9 - row) * 10;  // Left Col: CC 80, 70 .. 10
+    if (col == 9 && row >= 1 && row <= 8) return (9 - row) * 10 + 9; // Right Col: CC 89, 79 .. 19
+    if (row == 0 && col == 9) return 99;                          // Top-Right Mode/Logo LED
+    if (row == 0 && col == 0) return 90;                          // Top-Left Corner
+    return -1;
+}
+
+static inline int8_t drum_note_to_led_index(uint8_t note) {
+    // Central 8x8 Left Bank (Notes 36..67)
+    if (note >= 36 && note <= 67) {
+        uint8_t offset = note - 36;
+        uint8_t row    = 8 - (offset / 4);
+        uint8_t col    = 1 + (offset % 4);
+        return row * 10 + col;
+    }
+    // Central 8x8 Right Bank (Notes 68..99)
+    if (note >= 68 && note <= 99) {
+        uint8_t offset = note - 68;
+        uint8_t row    = 8 - (offset / 4);
+        uint8_t col    = 5 + (offset % 4);
+        return row * 10 + col;
+    }
+    // Right Column Scene Buttons (Notes 100..107, Top to Bottom)
+    if (note >= 100 && note <= 107) {
+        uint8_t row = 1 + (note - 100);
+        return row * 10 + 9;
+    }
+    // Top Row Buttons (Notes 28..35, Left to Right)
+    if (note >= 28 && note <= 35) {
+        uint8_t col = 1 + (note - 28);
+        return col; // row 0
+    }
+    // Left Column Buttons (Notes 108..115, Top to Bottom)
+    if (note >= 108 && note <= 115) {
+        uint8_t row = 1 + (note - 108);
+        return row * 10 + 0;
+    }
+    // Bottom Row Buttons (Notes 116..123 OR Notes 20..27, Left to Right)
+    if (note >= 116 && note <= 123) {
+        uint8_t col = 1 + (note - 116);
+        return 90 + col; // row 9
+    }
+    if (note >= 20 && note <= 26) {
+        uint8_t col = 1 + (note - 20);
+        return 90 + col; // row 9
+    }
+    // Novation Logo / Corner Notes
+    if (note == 27)  return 9;  // Top-Right (0,9)
+    if (note == 124) return 90; // Bottom-Left (9,0)
+    if (note == 125) return 99; // Bottom-Right (9,9)
+    return -1;
+}
+
+static inline int8_t lpp_cc_to_led_index(uint8_t cc) {
+    // Top Row: Launchpad Pro (CC 91..98) & Launchpad MK2 (CC 104..111)
+    if (cc >= 91 && cc <= 98)   return (cc - 90);
+    if (cc >= 104 && cc <= 111) return (cc - 103);
+
+    // Bottom Row: Launchpad Pro (CC 1..8)
+    if (cc >= 1 && cc <= 8) return 90 + cc;
+
+    // Left Column: CC 10, 20 .. 80
+    if (cc >= 10 && cc <= 80 && (cc % 10 == 0)) {
+        uint8_t row = 9 - (cc / 10);
+        return row * 10 + 0;
+    }
+    // Right Column: CC 19, 29 .. 89
+    if (cc >= 19 && cc <= 89 && (cc % 10 == 9)) {
+        uint8_t row = 9 - (cc / 10);
+        return row * 10 + 9;
+    }
+    // Corners
+    if (cc == 99) return 9; // Top-Right Logo LED (0,9)
+    if (cc == 90) return 0; // Top-Left Corner (0,0)
+    return -1;
+}
+
 static void set_mode(pad_mode_t new_mode) {
-    // 1. Send Note Off / CC clear for all 100 possible notes to prevent stuck MIDI triggers
-    for (uint8_t note = 0; note < 100; note++) {
-        midi_send_noteoff(&midi_device, 0, note, 0);
+    // 1. Send Note Off & CC 0 across all channels/notes to prevent stuck triggers
+    for (uint8_t i = 0; i < 128; i++) {
+        midi_send_noteoff(&midi_device, 0, i, 0);
+        midi_send_cc(&midi_device, 0, i, 0);
     }
 
-    // 2. Clear all physical keyboard state so the OS doesn't think a key is stuck down
+    // 2. Clear all physical keyboard state
     clear_keyboard();
 
-    current_mode     = new_mode % MODE_COUNT;
+    current_mode = new_mode % MODE_COUNT;
+    if (current_mode == MODE_LP_DRUM_RACK || current_mode == MODE_LP_PROGRAMMER) {
+        last_lp_layout = current_mode;
+    }
+
     mode_flash_timer = timer_read32();
 
-    if (current_mode != MODE_LP_PROGRAMMER) {
-        // Restore saved Keychron Launcher RGB effect when entering Mode 1 or 2
+    if (current_mode == MODE_MIDI_KC_RGB || current_mode == MODE_STANDARD_KBD) {
+        // Restore saved Keychron Launcher RGB effect when entering Mode 2 or 3
         rgb_matrix_reload_from_eeprom();
     }
 }
 
 /* ==========================================================================
- * 4. NATIVE QMK MIDI DEVICE CALLBACKS (Receives MIDI In from FL Studio)
+ * 4. NATIVE QMK MIDI DEVICE CALLBACKS (Receives MIDI In from Ableton/FL)
  * ========================================================================== */
-static void update_led_by_velocity(uint8_t note, uint8_t velocity) {
-    int8_t led_idx = launchpad_note_to_led_index(note);
+static void set_led_from_palette(int8_t led_idx, uint8_t velocity) {
     if (led_idx >= 0 && led_idx < RGB_MATRIX_LED_COUNT) {
         uint8_t v = velocity & 0x7F;
         RGB color;
@@ -125,17 +249,36 @@ static void update_led_by_velocity(uint8_t note, uint8_t velocity) {
     }
 }
 
+static void update_led_by_note(uint8_t note, uint8_t velocity) {
+    pad_mode_t active_layout = (current_mode == MODE_LP_PROGRAMMER) ? MODE_LP_PROGRAMMER :
+                               (current_mode == MODE_LP_DRUM_RACK)  ? MODE_LP_DRUM_RACK  : last_lp_layout;
+
+    int8_t led_idx = (active_layout == MODE_LP_DRUM_RACK)
+                         ? drum_note_to_led_index(note)
+                         : xy_note_to_led_index(note);
+    set_led_from_palette(led_idx, velocity);
+}
+
+static void update_led_by_cc(uint8_t cc, uint8_t val) {
+    // Always check standard Launchpad Pro / MK2 perimeter CCs first
+    int8_t led_idx = lpp_cc_to_led_index(cc);
+    if (led_idx < 0 && current_mode == MODE_LP_PROGRAMMER) {
+        led_idx = xy_note_to_led_index(cc);
+    }
+    set_led_from_palette(led_idx, val);
+}
+
 static void midi_in_noteon_cb(MidiDevice *device, uint8_t chan, uint8_t note, uint8_t vel) {
     (void)device;
     (void)chan;
-    update_led_by_velocity(note, vel);
+    update_led_by_note(note, vel);
 }
 
 static void midi_in_noteoff_cb(MidiDevice *device, uint8_t chan, uint8_t note, uint8_t vel) {
     (void)device;
     (void)chan;
     (void)vel;
-    update_led_by_velocity(note, 0);
+    update_led_by_note(note, 0);
 }
 
 static void midi_in_cc_cb(MidiDevice *device, uint8_t chan, uint8_t num, uint8_t val) {
@@ -145,19 +288,48 @@ static void midi_in_cc_cb(MidiDevice *device, uint8_t chan, uint8_t num, uint8_t
         // All Sound Off / All Notes Off -> Clear Grid
         memset(midi_led_state, 0, sizeof(midi_led_state));
     } else {
-        update_led_by_velocity(num, val);
+        update_led_by_cc(num, val);
+    }
+}
+
+// Listens for Novation Launchpad Pro Layout SysEx: F0 00 20 29 02 10 2C <layout> F7
+static void midi_in_sysex_cb(MidiDevice *device, uint16_t start, uint8_t length, uint8_t *data) {
+    (void)device;
+    (void)start;
+    for (uint8_t i = 0; i + 4 < length; i++) {
+        if (data[i] == 0x20 && data[i + 1] == 0x29 && data[i + 2] == 0x02 && data[i + 3] == 0x10) {
+            uint8_t cmd = data[i + 4];
+            if (cmd == 0x2C && (i + 5 < length)) {
+                uint8_t layout = data[i + 5];
+                if (layout == 0x01) {
+                    current_mode   = MODE_LP_DRUM_RACK;
+                    last_lp_layout = MODE_LP_DRUM_RACK;
+                } else if (layout == 0x03) {
+                    current_mode   = MODE_LP_PROGRAMMER;
+                    last_lp_layout = MODE_LP_PROGRAMMER;
+                }
+            } else if (cmd == 0x0E && (i + 5 < length)) {
+                // Set All LEDs SysEx (F0 00 20 29 02 10 0E <color> F7)
+                uint8_t v = data[i + 5] & 0x7F;
+                RGB color;
+                memcpy_P(&color, &launchpad_palette[v], sizeof(RGB));
+                for (uint8_t led = 0; led < RGB_MATRIX_LED_COUNT; led++) {
+                    midi_led_state[led] = color;
+                }
+            }
+        }
     }
 }
 
 /* ==========================================================================
- * 5. RGB MATRIX RENDERING (Overrides Keychron RGB in Mode 0)
+ * 5. RGB MATRIX RENDERING (Overrides Keychron RGB in Modes 0 & 1)
  * ========================================================================== */
 static void render_launchpad_leds(uint8_t led_min, uint8_t led_max) {
     uint8_t brightness = rgb_matrix_get_val();
-    if (brightness < 32) brightness = 200; // Fallback if Launcher brightness is turned down to 0
+    if (brightness < 32) brightness = 200; // Fallback if Launcher brightness is 0
 
-    // 1. In Launchpad Programmer Mode, paint all 100 LEDs from midi_led_state
-    if (current_mode == MODE_LP_PROGRAMMER) {
+    // 1. In Launchpad Modes (0 = Drum Rack, 1 = XY Programmer), paint all 100 LEDs
+    if (current_mode == MODE_LP_DRUM_RACK || current_mode == MODE_LP_PROGRAMMER) {
         for (uint8_t i = led_min; i < led_max; i++) {
             uint8_t r = ((uint16_t)midi_led_state[i].r * brightness) >> 8;
             uint8_t g = ((uint16_t)midi_led_state[i].g * brightness) >> 8;
@@ -168,17 +340,19 @@ static void render_launchpad_leds(uint8_t led_min, uint8_t led_max) {
 
     // 2. Interactive 3-Key Combo Menu on Top Row: Hold (0,0) + (0,4) + (0,5)
     if (combo_mask == 0x07) {
-        if (1 >= led_min && 1 < led_max) rgb_matrix_set_color(1, 255, 0, 0);   // (0,1) Red = Mode 0
-        if (2 >= led_min && 2 < led_max) rgb_matrix_set_color(2, 0, 255, 0);   // (0,2) Green = Mode 1
-        if (3 >= led_min && 3 < led_max) rgb_matrix_set_color(3, 0, 0, 255);   // (0,3) Blue = Mode 2
+        if (1 >= led_min && 1 < led_max) rgb_matrix_set_color(1, 255, 180, 0); // (0,1) Yellow = Mode 0 (Drum Rack)
+        if (2 >= led_min && 2 < led_max) rgb_matrix_set_color(2, 255, 0, 80);  // (0,2) Pink   = Mode 1 (XY Programmer)
+        if (3 >= led_min && 3 < led_max) rgb_matrix_set_color(3, 0, 255, 80);  // (0,3) Green  = Mode 2 (MIDI + KC RGB)
+        if (6 >= led_min && 6 < led_max) rgb_matrix_set_color(6, 0, 120, 255); // (0,6) Blue   = Mode 3 (Standard KBD)
     }
 
     // 3. 600ms Top-Row Mode Switch Flash
     if (mode_flash_timer && timer_elapsed32(mode_flash_timer) < 600) {
         RGB flash_color = {0, 0, 0};
-        if (current_mode == MODE_LP_PROGRAMMER) flash_color = (RGB){255, 0, 50};
-        if (current_mode == MODE_MIDI_KC_RGB)   flash_color = (RGB){0, 255, 80};
-        if (current_mode == MODE_STANDARD_KBD)  flash_color = (RGB){0, 120, 255};
+        if (current_mode == MODE_LP_DRUM_RACK)  flash_color = (RGB){255, 180, 0}; // Yellow = Drum Rack
+        if (current_mode == MODE_LP_PROGRAMMER) flash_color = (RGB){255, 0, 80};  // Pink   = XY Programmer
+        if (current_mode == MODE_MIDI_KC_RGB)   flash_color = (RGB){0, 255, 80};  // Green  = MIDI + KC RGB
+        if (current_mode == MODE_STANDARD_KBD)  flash_color = (RGB){0, 120, 255}; // Blue   = Standard KBD
 
         for (uint8_t i = 0; i < 10; i++) {
             if (i >= led_min && i < led_max) {
@@ -211,6 +385,7 @@ void keyboard_post_init_kb(void) {
     midi_register_noteon_callback(&midi_device, midi_in_noteon_cb);
     midi_register_noteoff_callback(&midi_device, midi_in_noteoff_cb);
     midi_register_cc_callback(&midi_device, midi_in_cc_cb);
+    midi_register_sysex_callback(&midi_device, midi_in_sysex_cb);
 
     // Ensure RGB Matrix driver is active so indicators_user runs every frame
     if (!rgb_matrix_is_enabled()) {
@@ -272,9 +447,10 @@ bool process_record_keychron_kb(uint16_t keycode, keyrecord_t *record) {
     }
 
     if (combo_mask == 0x07 && record->event.pressed) {
-        if (row == 0 && col == 1) { set_mode(MODE_LP_PROGRAMMER); combo_triggered = true; return false; }
-        if (row == 0 && col == 2) { set_mode(MODE_MIDI_KC_RGB);   combo_triggered = true; return false; }
-        if (row == 0 && col == 3) { set_mode(MODE_STANDARD_KBD);  combo_triggered = true; return false; }
+        if (row == 0 && col == 1) { set_mode(MODE_LP_DRUM_RACK);  combo_triggered = true; return false; }
+        if (row == 0 && col == 2) { set_mode(MODE_LP_PROGRAMMER); combo_triggered = true; return false; }
+        if (row == 0 && col == 3) { set_mode(MODE_MIDI_KC_RGB);   combo_triggered = true; return false; }
+        if (row == 0 && col == 6) { set_mode(MODE_STANDARD_KBD);  combo_triggered = true; return false; }
     }
 
     /* --- B. Keychron Factory Reset Check (4-second Corner Hold) --- */
@@ -298,29 +474,43 @@ bool process_record_keychron_kb(uint16_t keycode, keyrecord_t *record) {
         }
     }
 
-    /* --- C. Optional Custom Keycodes for Mode Switching --- */
+    /* --- C. Custom Keycodes for Mode Switching --- */
     if (record->event.pressed) {
         switch (keycode) {
-            case QK_KB_0 + 12: set_mode((current_mode + 1) % MODE_COUNT); return false;
-            case QK_KB_0 + 13: set_mode(MODE_LP_PROGRAMMER);              return false;
-            case QK_KB_0 + 14: set_mode(MODE_MIDI_KC_RGB);                return false;
-            case QK_KB_0 + 15: set_mode(MODE_STANDARD_KBD);               return false;
+            case KC_LP_MODE_CYCLE: set_mode((current_mode + 1) % MODE_COUNT); return false;
+            case KC_LP_MODE_DRUM:  set_mode(MODE_LP_DRUM_RACK);               return false;
+            case KC_LP_MODE_PROG:  set_mode(MODE_LP_PROGRAMMER);              return false;
+            case KC_LP_MODE_FX:    set_mode(MODE_MIDI_KC_RGB);                return false;
+            case KC_LP_MODE_KBD:   set_mode(MODE_STANDARD_KBD);               return false;
         }
     }
 
-    /* --- D. MIDI Mode Interception (Modes 0 and 1) --- */
-    if (current_mode == MODE_LP_PROGRAMMER || current_mode == MODE_MIDI_KC_RGB) {
-        uint8_t note = matrix_to_launchpad_note(row, col);
+    /* --- D. MIDI Mode Interception (Modes 0, 1, and 2) --- */
+    if (current_mode != MODE_STANDARD_KBD) {
+        pad_mode_t active_layout = (current_mode == MODE_LP_PROGRAMMER) ? MODE_LP_PROGRAMMER :
+                                   (current_mode == MODE_LP_DRUM_RACK)  ? MODE_LP_DRUM_RACK  : last_lp_layout;
 
-        if (record->event.pressed) {
-            midi_send_noteon(&midi_device, 0, note, 127);
-            if (row == 0) {
-                midi_send_cc(&midi_device, 0, note, 127);
+        if (active_layout == MODE_LP_DRUM_RACK) {
+            int8_t note = matrix_to_drum_note(row, col);
+            int8_t cc   = matrix_to_lpp_cc(row, col);
+
+            if (record->event.pressed) {
+                if (note >= 0) midi_send_noteon(&midi_device, 0, (uint8_t)note, 127);
+                if (cc >= 0)   midi_send_cc(&midi_device, 0, (uint8_t)cc, 127);
+            } else {
+                if (note >= 0) midi_send_noteoff(&midi_device, 0, (uint8_t)note, 0);
+                if (cc >= 0)   midi_send_cc(&midi_device, 0, (uint8_t)cc, 0);
             }
         } else {
-            midi_send_noteoff(&midi_device, 0, note, 0);
-            if (row == 0) {
-                midi_send_cc(&midi_device, 0, note, 0);
+            uint8_t note = matrix_to_xy_note(row, col);
+            int8_t  cc   = matrix_to_lpp_cc(row, col);
+
+            if (record->event.pressed) {
+                midi_send_noteon(&midi_device, 0, note, 127);
+                if (cc >= 0) midi_send_cc(&midi_device, 0, (uint8_t)cc, 127);
+            } else {
+                midi_send_noteoff(&midi_device, 0, note, 0);
+                if (cc >= 0) midi_send_cc(&midi_device, 0, (uint8_t)cc, 0);
             }
         }
         return false;
